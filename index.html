@@ -853,7 +853,7 @@
     font-size: 17px; line-height: 1;
     padding: 0;
   }
-  .qty span { min-width: 28px; text-align: center; font-size: 14px; font-variant-numeric: tabular-nums; }
+  .qty span { min-width: 38px; text-align: center; font-size: 14px; font-variant-numeric: tabular-nums; }
   .goal-grid {
     display: grid;
     grid-template-columns: repeat(20, 1fr);
@@ -3033,6 +3033,11 @@ function fmtNum(n) {
   return String(Math.round(n * 10) / 10);
 }
 
+// Portions step in quarters, so they need two decimals (fmtNum would show 0.25 as 0.3).
+function fmtQty(n) {
+  return String(Math.round(n * 100) / 100);
+}
+
 function fmtFoodMeta(kcal, protein, price) {
   return Math.round(kcal) + ' kcal · ' + fmtNum(protein) + 'g · ₹' + fmtNum(price);
 }
@@ -3205,17 +3210,17 @@ function renderFood() {
     minus.textContent = '−';
     minus.setAttribute('aria-label', 'Less ' + it.name);
     const val = document.createElement('span');
-    val.textContent = '×' + fmtNum(it.qty);
+    val.textContent = '×' + fmtQty(it.qty);
     const plus = document.createElement('button');
     plus.textContent = '+';
     plus.setAttribute('aria-label', 'More ' + it.name);
     const step = d => {
-      it.qty = Math.max(0.5, Math.min(20, it.qty + d));
+      it.qty = Math.max(0.25, Math.min(20, it.qty + d));
       commitFood();
       renderFood();
     };
-    minus.addEventListener('click', () => step(-0.5));
-    plus.addEventListener('click', () => step(0.5));
+    minus.addEventListener('click', () => step(-0.25));
+    plus.addEventListener('click', () => step(0.25));
     qty.append(minus, val, plus);
 
     const rm = document.createElement('button');
@@ -3497,7 +3502,7 @@ function buildFoodText(iso) {
   lines.push('');
   const eaten = day ? day.items.filter(i => i.done) : [];
   eaten.forEach((it, i) => {
-    lines.push((i + 1) + '. ' + it.name + (it.qty !== 1 ? ' ×' + fmtNum(it.qty) : '') + ': ' +
+    lines.push((i + 1) + '. ' + it.name + (it.qty !== 1 ? ' ×' + fmtQty(it.qty) : '') + ': ' +
       Math.round(it.kcal * it.qty) + ' kcal, ' + fmtNum(it.protein * it.qty) + 'g protein');
   });
   const t = foodTotals(day);
