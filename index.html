@@ -1006,6 +1006,9 @@
         <button class="tool-btn" id="goals-btn">Food goals</button>
         <button class="tool-btn" id="sync-btn">Website sync</button>
       </div>
+      <div class="home-tools">
+        <button class="tool-btn" id="cloud-btn">Cloud sync</button>
+      </div>
     </details>
   </section>
 
@@ -1345,6 +1348,9 @@ function normalizeSettings(s) {
     restSeconds: [0, 60, 90, 120].includes(s.restSeconds) ? s.restSeconds : 90,
     // Token for pushing gym days and full sessions to lokeshnanda.com (travels with backups)
     syncToken: typeof s.syncToken === 'string' && s.syncToken ? s.syncToken : null,
+    // Cloud sync: the user's own Cloudflare Worker and its token (travel with backups)
+    cloudUrl: typeof s.cloudUrl === 'string' && s.cloudUrl ? s.cloudUrl : null,
+    cloudToken: typeof s.cloudToken === 'string' && s.cloudToken ? s.cloudToken : null,
     // Daily food targets
     kcalGoal: finiteOr(s.kcalGoal, 0) > 0 ? finiteOr(s.kcalGoal, 0) : 1800,
     proteinGoal: finiteOr(s.proteinGoal, 0) > 0 ? finiteOr(s.proteinGoal, 0) : 110,
@@ -1353,6 +1359,7 @@ function normalizeSettings(s) {
 
 function saveData(d) {
   localStorage.setItem(STORE_KEY, JSON.stringify(d));
+  cloudChanged(); // every save goes through here, so cloud sync sees every change
 }
 
 let data = loadData();
@@ -2958,6 +2965,324 @@ $('sync-btn').addEventListener('click', () => {
 window.addEventListener('online', flushGymSync);
 window.addEventListener('online', flushSessionSync);
 
+/* ---------------- Cloud sync ----------------
+   Opt-in, two-way sync of everything (sessions, food days, body weight,
+   inventory, custom exercises, settings) with the user's own Cloudflare
+   Worker (see cloudflare/README.md). The device stays the source of truth
+   for the UI; the cloud is a second copy that other devices merge with.
+
+   Each syncable thing is one record, keyed 'kind/id'. Nothing in the app
+   has to flag its own edits: saveData() calls cloudChanged(), which hashes
+   every record and compares it with the hash it had at the last sync
+   (`shadow`). Whatever differs is stamped with the time and queued in
+   `dirty`. Conflicts resolve per record, newest stamp wins.
+
+   Until a device has completed its first sync, its records are stamped 1
+   (older than anything real), so connecting a new or restored device can
+   only add to the cloud copy, never overwrite or delete from it. */
+
+const CLOUD_KEY = 'replog-cloud-v1';
+const CLOUD_PUSH_MAX = 100; // the Worker's per-request cap
+
+function loadCloud() {
+  try {
+    const c = JSON.parse(localStorage.getItem(CLOUD_KEY));
+    if (c && typeof c === 'object' && c.shadow && typeof c.shadow === 'object' && c.dirty && typeof c.dirty === 'object') {
+      return { cursor: Number.isInteger(c.cursor) ? c.cursor : null, shadow: c.shadow, dirty: c.dirty, last: c.last || null };
+    }
+  } catch (e) { /* fall through to a fresh state */ }
+  return { cursor: null, shadow: {}, dirty: {}, last: null };
+}
+
+// cursor: highest server revision seen (null = never synced);
+// shadow: { key: hash at last sync }; dirty: { key: { t: stamp, h: hash | null when deleted } }.
+let cloud = loadCloud();
+let cloudBusy = false, cloudTimer = null, cloudError = '';
+
+function saveCloud() {
+  try { localStorage.setItem(CLOUD_KEY, JSON.stringify(cloud)); } catch (e) { /* storage full: rebuilt on next sync */ }
+}
+
+function resetCloud() {
+  cloud = { cursor: null, shadow: {}, dirty: {}, last: null };
+  cloudError = '';
+  saveCloud();
+}
+
+function cloudOn() {
+  return !!(data.settings.cloudUrl && data.settings.cloudToken);
+}
+
+// Settings as synced: everything except the cloud connection itself.
+function cloudSettingsDoc() {
+  const s = Object.assign({}, data.settings);
+  delete s.cloudUrl;
+  delete s.cloudToken;
+  return s;
+}
+
+function cloudRecords() {
+  const m = new Map();
+  for (const s of data.sessions) if (s && typeof s.id === 'string' && s.id) m.set('session/' + s.id, s);
+  for (const iso of Object.keys(data.foodDays)) m.set('food/' + iso, data.foodDays[iso]);
+  for (const iso of Object.keys(data.weights)) m.set('weight/' + iso, data.weights[iso]);
+  m.set('inventory/all', data.foods);
+  m.set('exercises/all', data.customExercises);
+  m.set('settings/all', cloudSettingsDoc());
+  return m;
+}
+
+// cyrb53: a fast 53-bit string hash, plenty to tell two versions of a record apart.
+function cloudHash(value) {
+  const str = JSON.stringify(value);
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+}
+
+// Finds what changed since the last sync and stamps it.
+function cloudMark() {
+  const stamp = cloud.cursor === null ? 1 : Date.now();
+  const recs = cloudRecords();
+  let changed = false;
+  for (const [key, val] of recs) {
+    const h = cloudHash(val);
+    const d = cloud.dirty[key];
+    if (h === cloud.shadow[key]) {
+      if (d) { delete cloud.dirty[key]; changed = true; } // edited back to the synced version
+    } else if (!d || d.h !== h) {
+      cloud.dirty[key] = { t: stamp, h };
+      changed = true;
+    }
+  }
+  for (const key of Object.keys(cloud.shadow)) {
+    if (recs.has(key)) continue;
+    const d = cloud.dirty[key];
+    if (!d || d.h !== null) { cloud.dirty[key] = { t: stamp, h: null }; changed = true; }
+  }
+  // Created and removed again before it ever synced: nothing to send.
+  for (const key of Object.keys(cloud.dirty)) {
+    if (!recs.has(key) && !(key in cloud.shadow)) { delete cloud.dirty[key]; changed = true; }
+  }
+  if (changed) saveCloud();
+}
+
+function cloudChanged() {
+  if (!cloudOn()) return;
+  cloudMark();
+  cloudSchedule(2500); // batch a burst of edits (ticking food items) into one request
+}
+
+function cloudSchedule(ms) {
+  clearTimeout(cloudTimer);
+  cloudTimer = setTimeout(cloudSync, ms);
+}
+
+// Applies one record from the cloud to `data`. Returns true when data changed.
+function cloudApply(r) {
+  if (!r || typeof r.kind !== 'string' || typeof r.id !== 'string') return false;
+  const key = r.kind + '/' + r.id;
+  const d = cloud.dirty[key];
+  if (d && d.t > r.t) return false; // the local edit is newer; it is pushed on the next round
+
+  if (r.deleted) {
+    if (r.kind === 'session') data.sessions = data.sessions.filter(s => s.id !== r.id);
+    else if (r.kind === 'food') delete data.foodDays[r.id];
+    else if (r.kind === 'weight') delete data.weights[r.id];
+    else return false;
+    const had = key in cloud.shadow || !!d;
+    delete cloud.shadow[key];
+    delete cloud.dirty[key];
+    return had;
+  }
+
+  let val;
+  if (r.kind === 'session') {
+    const s = r.data;
+    if (!s || typeof s !== 'object' || s.id !== r.id || !DAY_META[s.type] || !Array.isArray(s.entries) || typeof s.date !== 'string') return false;
+    val = s;
+  } else if (r.kind === 'food') {
+    val = normalizeFoodDays({ [r.id]: r.data })[r.id];
+  } else if (r.kind === 'weight') {
+    val = normalizeWeights({ [r.id]: r.data })[r.id];
+  } else if (r.kind === 'inventory' && r.id === 'all') {
+    val = Array.isArray(r.data) ? normalizeFoods(r.data) : undefined;
+  } else if (r.kind === 'exercises' && r.id === 'all') {
+    const c = r.data;
+    const names = list => (Array.isArray(list) ? list.filter(x => typeof x === 'string' && x) : []);
+    val = c && typeof c === 'object' ? { push: names(c.push), pull: names(c.pull), legs: names(c.legs) } : undefined;
+  } else if (r.kind === 'settings' && r.id === 'all') {
+    val = r.data && typeof r.data === 'object'
+      ? normalizeSettings(Object.assign({}, r.data, { cloudUrl: data.settings.cloudUrl, cloudToken: data.settings.cloudToken }))
+      : undefined;
+  }
+  if (val === undefined) return false; // unknown kind or malformed: leave local data alone
+
+  const h = cloudHash(r.kind === 'settings' ? Object.assign({}, val, { cloudUrl: undefined, cloudToken: undefined }) : val);
+  const same = !d && cloud.shadow[key] === h;
+  cloud.shadow[key] = h;
+  delete cloud.dirty[key];
+  if (same) return false; // already have this version
+
+  if (r.kind === 'session') {
+    const idx = data.sessions.findIndex(s => s.id === r.id);
+    if (idx >= 0) data.sessions[idx] = val;
+    else data.sessions.push(val);
+  } else if (r.kind === 'food') data.foodDays[r.id] = val;
+  else if (r.kind === 'weight') data.weights[r.id] = val;
+  else if (r.kind === 'inventory') data.foods = val;
+  else if (r.kind === 'exercises') data.customExercises = val;
+  else if (r.kind === 'settings') data.settings = val;
+  return true;
+}
+
+// Redraws whatever is on screen after cloud changes landed in `data`.
+function cloudRefresh() {
+  renderTzButton();
+  renderUnitButton();
+  renderRestButton();
+  renderSyncButton();
+  renderGoalsButton();
+  if (!$('food-modal').hidden || !$('progress-modal').hidden) return; // do not redraw under an open editor
+  const view = VIEWS.find(v => !$(v).hidden);
+  if (view === 'view-home') renderDayCards();
+  else if (view === 'view-history') renderHistory();
+  else if (view === 'view-calendar') renderCalendar();
+  else if (view === 'view-exercises') renderExerciseManager();
+  else if (view === 'view-food') {
+    if (data.foodDays[foodDate]) foodDay = data.foodDays[foodDate];
+    renderFood();
+  }
+  else if (view === 'view-inventory') renderInventory();
+  else if (view === 'view-weight') renderWeight();
+  else if (view === 'view-insights') renderInsights();
+  // An open session editor is left alone: it holds its own working copy.
+}
+
+// One sync: push what is dirty, pull what is new, repeat until both are empty.
+// `announce` toasts the outcome (used when the user asked for the sync).
+async function cloudSync(announce) {
+  if (announce !== true) announce = false; // also called as an event handler
+  if (cloudBusy || !cloudOn()) return;
+  if (navigator.onLine === false) { if (announce) toast('Cloud sync: offline, will retry'); return; }
+  cloudBusy = true;
+  clearTimeout(cloudTimer);
+  const url = data.settings.cloudUrl, token = data.settings.cloudToken;
+  let applied = false, ok = false;
+  try {
+    cloudMark();
+    for (let round = 0; round < 500; round++) {
+      const recs = cloudRecords();
+      const sent = Object.keys(cloud.dirty).slice(0, CLOUD_PUSH_MAX).map(key => {
+        const cut = key.indexOf('/');
+        const d = cloud.dirty[key];
+        const c = { kind: key.slice(0, cut), id: key.slice(cut + 1), t: d.t };
+        if (d.h === null) c.deleted = true;
+        else c.data = recs.get(key);
+        return { key, h: d.h, c };
+      });
+      const res = await fetch(url + '/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+        body: JSON.stringify({ since: cloud.cursor || 0, changes: sent.map(x => x.c) }),
+      });
+      // Cloud sync was turned off or re-pointed while the request was in flight.
+      if (url !== data.settings.cloudUrl || token !== data.settings.cloudToken) return;
+      if (res.status === 401) { cloudError = 'token rejected'; break; }
+      if (!res.ok) { cloudError = 'server error ' + res.status; break; }
+      const body = await res.json();
+      if (!body || !Array.isArray(body.changes) || !Number.isInteger(body.cursor)) { cloudError = 'unexpected reply'; break; }
+
+      // What was sent is now clean, unless it was edited again in the meantime.
+      for (const x of sent) {
+        const d = cloud.dirty[x.key];
+        if (!d || d.h !== x.h) continue;
+        delete cloud.dirty[x.key];
+        if (x.h === null) delete cloud.shadow[x.key];
+        else cloud.shadow[x.key] = x.h;
+      }
+      let roundApplied = false;
+      for (const r of body.changes) if (cloudApply(r)) roundApplied = true;
+      if (roundApplied) {
+        applied = true;
+        data.sessions.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+        // Data first, sync state second: if the app dies in between, the
+        // leftover looks like a local edit and is simply pushed again.
+        localStorage.setItem(STORE_KEY, JSON.stringify(data));
+      }
+      cloud.cursor = body.cursor;
+      cloud.last = Date.now();
+      saveCloud();
+      if (!body.more && !Object.keys(cloud.dirty).length) { ok = true; cloudError = ''; break; }
+    }
+  } catch (e) {
+    cloudError = 'could not reach the Worker';
+  } finally {
+    cloudBusy = false;
+  }
+  if (applied) cloudRefresh();
+  renderCloudButton();
+  if (announce) toast(ok ? 'Cloud sync: up to date' : 'Cloud sync failed: ' + cloudError);
+  else if (!ok && cloudError === 'token rejected') toast('Cloud sync token rejected: check Cloud sync');
+}
+
+function renderCloudButton() {
+  $('cloud-btn').textContent = 'Cloud sync · ' + (!cloudOn() ? 'off' : cloudError ? 'error' : 'on');
+}
+
+$('cloud-btn').addEventListener('click', () => {
+  const status = !cloudOn() ? ''
+    : cloudError ? '\nLast attempt failed: ' + cloudError + '.'
+    : cloud.last ? '\nLast synced ' + new Date(cloud.last).toLocaleString() + '.' : '';
+  const enteredUrl = prompt(
+    'Cloud sync keeps a copy of everything (workouts, food, weight, inventory, settings) in your own ' +
+    'Cloudflare account and syncs it across your devices. Setup steps are in cloudflare/README.md.' + status +
+    '\nPaste your Worker URL, or leave blank to turn off:',
+    data.settings.cloudUrl || ''
+  );
+  if (enteredUrl === null) return;
+  const url = enteredUrl.trim().replace(/\/+$/, '').replace(/\/sync$/, '');
+  if (!url) {
+    if (!cloudOn()) return;
+    data.settings.cloudUrl = data.settings.cloudToken = null;
+    clearTimeout(cloudTimer);
+    resetCloud();
+    saveData(data);
+    renderCloudButton();
+    toast('Cloud sync off. Data stays on this device');
+    return;
+  }
+  if (!/^https:\/\/\S+$/.test(url) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(url)) {
+    toast('The Worker URL must start with https://');
+    return;
+  }
+  // Prefilled with the website sync token when there is one, for people who use one token for both.
+  const enteredToken = prompt('Sync token (the SYNC_TOKEN secret you set on the Worker):',
+    data.settings.cloudToken || data.settings.syncToken || '');
+  if (enteredToken === null) return;
+  const token = enteredToken.trim();
+  if (!token) { toast('A sync token is required'); return; }
+  if (url !== data.settings.cloudUrl || token !== data.settings.cloudToken) resetCloud();
+  data.settings.cloudUrl = url;
+  data.settings.cloudToken = token;
+  saveData(data);
+  renderCloudButton();
+  toast('Cloud sync: syncing…');
+  cloudSync(true);
+});
+
+window.addEventListener('online', () => cloudSync());
+// Coming back to the app is when another device's changes are most likely waiting.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && cloudOn()) cloudSchedule(400);
+});
+
 /* ---------------- Export / import ---------------- */
 
 $('export-btn').addEventListener('click', () => {
@@ -2999,6 +3324,9 @@ $('import-file').addEventListener('change', () => {
         foodDays: normalizeFoodDays(d.foodDays),
         weights: normalizeWeights(d.weights),
       };
+      // An imported backup is treated like a new device: it merges with the
+      // cloud copy instead of deleting whatever the backup does not contain.
+      resetCloud();
       saveData(data);
       renderDayCards();
       renderGoalsButton();
@@ -3006,6 +3334,7 @@ $('import-file').addEventListener('change', () => {
       renderUnitButton();
       renderRestButton();
       renderSyncButton();
+      renderCloudButton();
       flushGymSync();
       flushSessionSync();
       toast('Backup imported');
@@ -4366,8 +4695,10 @@ renderUnitButton();
 renderRestButton();
 renderSyncButton();
 renderGoalsButton();
+renderCloudButton();
 flushGymSync();
 flushSessionSync();
+cloudSync();
 if (navigator.share) { $('share-btn').hidden = false; $('food-share').hidden = false; }
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
 showHome();

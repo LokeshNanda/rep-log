@@ -1,0 +1,9 @@
+name = "rep-log-sync"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "rep-log"
+# Replace with the id printed by: npx wrangler d1 create rep-log
+database_id = "9106b57c-6c46-4c86-84e3-1277a689c017"

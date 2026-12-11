@@ -35,7 +35,7 @@ The **Food** card on the home screen opens today's food log, modeled on a simple
 - **Calorie goal graph**: a GitHub-style grid of the last 20 weeks at the bottom of the food screen. A logged day is green when its total is at or under the calorie goal and red when over; unlogged days stay grey. Tap a square to open that day.
 - **Copy for LLM** on the food screen exports the day's ticked items, totals against goals, and body weight for the coach.
 
-Food and weight stay on the device (and in backups); website sync does not send them.
+Food and weight stay on the device (and in backups) unless you turn on **Cloud sync**; website sync does not send them.
 
 ## Insights
 
@@ -60,6 +60,10 @@ Averages cover logged days only, and findings appear only when there is enough d
 
 Everything lives in your browser's localStorage — no server, no account. **Export backup / Import backup** moves your full history, custom exercises, and settings between devices. Leave the weight blank for bodyweight exercises (logged as `BW`).
 
+Browser storage can be lost: clearing site data, uninstalling the app, a lost or reset phone, or the browser evicting storage for a site it thinks is unused all wipe it. Export a backup now and then, or turn on cloud sync.
+
+**Cloud sync (optional, your own Cloudflare account).** The "Cloud sync" setting keeps a second copy of everything (sessions, food days, body weight, inventory, custom exercises, settings) in a Cloudflare D1 database that you own, and keeps your devices in step with each other. You deploy one small Worker from the [`cloudflare/`](cloudflare/README.md) folder (free plan is enough for personal use), then paste its URL and token into the app. Edits sync a couple of seconds after you make them and whenever the app opens; offline edits go up later. If two devices change the same record, the later edit wins. The first sync from a device only adds to the cloud copy, so connecting a new phone restores your history instead of overwriting it. The data sits in plain SQL tables and views, ready for your own analytics.
+
 **Website sync (optional).** The "Website sync" setting pushes two things with one token: gym *days* (dates only) to the public consistency grid on [lokeshnanda.com/now](https://lokeshnanda.com/now/), and *full sessions* (exercises, weights, times, notes) to a private, token-protected endpoint that only the owner's private workout site can read; nothing public ever serves them. Paste the sync token once (it travels with backups); every saved session is pushed at that moment as a one-time history load, and new saves, edits and deletes push automatically after that, with an offline queue that retries the next time the app opens. Blank the token to turn both off.
 
 ## Roadmap
@@ -68,4 +72,4 @@ The feature roadmap lives in [docs/ROADMAP.md](docs/ROADMAP.md). The primary use
 
 ## Deploying
 
-Static files, no build. Deploy the folder (index.html, sw.js, manifest.webmanifest, icons/) to any static host. **When deploying an update, bump the `CACHE` version at the top of `sw.js`.** Icons are pre-rendered; regenerate after editing `icons/icon.svg` with `node scripts/make-icons.mjs` (needs `playwright-core` + Edge).
+Static files, no build. Deploy the folder (index.html, sw.js, manifest.webmanifest, icons/) to any static host. The `cloudflare/` folder is the optional sync backend and is deployed separately (see its README). **When deploying an update, bump the `CACHE` version at the top of `sw.js`.** Icons are pre-rendered; regenerate after editing `icons/icon.svg` with `node scripts/make-icons.mjs` (needs `playwright-core` + Edge).

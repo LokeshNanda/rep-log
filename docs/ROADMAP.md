@@ -5,6 +5,7 @@ The primary use case is feeding an AI coach: the log is pasted daily into Google
 ## 1. Never lose a workout (reliability first)
 
 - [x] **Draft autosave**: the in-progress session is mirrored to localStorage on every change; the home screen offers to resume an unfinished session, so a tab reload mid-workout loses nothing.
+- [x] **Cloud sync**: optional two-way sync of everything (sessions, food, weight, inventory, custom exercises, settings) to a Cloudflare Worker and D1 database in the user's own account, so a lost phone or cleared browser loses nothing and several devices stay in step. SQL views over the data are ready for analytics.
 - [ ] **Screen Wake Lock**: keep the screen on during a session (`navigator.wakeLock`), as a toggle.
 - [ ] **Rest timer notification**: vibration only fires while the page is visible; fall back to a Notification (with permission) so the "Go!" alert lands on a locked phone.
 
