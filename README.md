@@ -2,7 +2,7 @@
 
 A workout logger for Push / Pull / Legs training, built to feed an LLM coach. Installable as an app (PWA) and fully offline-capable.
 
-**Live:** https://rep-logs.netlify.app/
+**Live:** https://lokeshnanda.com/rep-log/
 
 ## How it works
 
@@ -64,7 +64,7 @@ Browser storage can be lost: clearing site data, uninstalling the app, a lost or
 
 **Cloud sync (optional, your own Cloudflare account).** The "Cloud sync" setting keeps a second copy of everything (sessions, food days, body weight, inventory, custom exercises, settings) in a Cloudflare D1 database that you own, and keeps your devices in step with each other. You deploy one small Worker from the [`cloudflare/`](cloudflare/README.md) folder (free plan is enough for personal use), then paste its URL and token into the app. Edits sync a couple of seconds after you make them and whenever the app opens; offline edits go up later. If two devices change the same record, the later edit wins. The first sync from a device only adds to the cloud copy, so connecting a new phone restores your history instead of overwriting it. The data sits in plain SQL tables and views, ready for your own analytics.
 
-**Website sync (optional).** The "Website sync" setting pushes two things with one token: gym *days* (dates only) to the public consistency grid on [lokeshnanda.com/now](https://lokeshnanda.com/now/), and *full sessions* (exercises, weights, times, notes) to a private, token-protected endpoint that only the owner's private workout site can read; nothing public ever serves them. Paste the sync token once (it travels with backups); every saved session is pushed at that moment as a one-time history load, and new saves, edits and deletes push automatically after that, with an offline queue that retries the next time the app opens. Blank the token to turn both off.
+**Website sync (optional).** The "Website sync" setting pushes two things with one token: gym *days* (dates only) to the public consistency grid on [lokeshnanda.com/now](https://lokeshnanda.com/now/), and *full sessions* (exercises, weights, times, notes) to a private, token-protected endpoint that only the owner's private workout site can read; nothing public ever serves them. Paste the sync token once (it travels with backups); every saved session is pushed at that moment as a one-time history load, and new saves, edits and deletes push automatically after that, with an offline queue that retries the next time the app opens. Blank the token to turn both off. The first time the app opens with a token set, it also pulls the grid's dates back in once: any gym day the website has that the app does not (for example days marked there by hand) becomes a marked day, which counts in the home card, calendar, streaks and Insights but has no workout details. Marked days travel with backups and cloud sync.
 
 ## Roadmap
 

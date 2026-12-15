@@ -1310,6 +1310,13 @@ function normalizeWeights(o) {
   return out;
 }
 
+// Gym days known by date only (imported from the website's consistency grid):
+// a sorted list of 'YYYY-MM-DD'. They count as trained days but carry no session.
+function normalizeGymDays(list) {
+  if (!Array.isArray(list)) return [];
+  return [...new Set(list.filter(x => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x)))].sort();
+}
+
 function loadData() {
   try {
     const raw = localStorage.getItem(STORE_KEY);
@@ -1322,6 +1329,8 @@ function loadData() {
         d.foods = normalizeFoods(d.foods);
         d.foodDays = normalizeFoodDays(d.foodDays);
         d.weights = normalizeWeights(d.weights);
+        d.gymDays = normalizeGymDays(d.gymDays);
+        d.gymDaysImported = !!d.gymDaysImported;
         return d;
       }
     }
@@ -1330,6 +1339,7 @@ function loadData() {
     customExercises: { push: [], pull: [], legs: [] }, sessions: [], settings: normalizeSettings(null),
     syncQueue: [], sessionQueue: [],
     foods: normalizeFoods(null), foodDays: {}, weights: {},
+    gymDays: [], gymDaysImported: false,
   };
 }
 
@@ -1690,7 +1700,7 @@ function renderHomeStats() {
   const wrap = $('home-stats');
   wrap.innerHTML = '';
 
-  const byDate = sessionsByDate();
+  const byDate = trainedByDate();
   const today = todayISO();
   const [year, month, todayDay] = today.split('-').map(Number);
   const monthKey = today.slice(0, 7);
@@ -1940,6 +1950,14 @@ function sessionsByDate() {
   return map;
 }
 
+// Every trained day: session dates plus marked gym days, which map to an
+// empty list. Used wherever days are counted (home card, calendar, streaks).
+function trainedByDate() {
+  const map = sessionsByDate();
+  for (const d of data.gymDays) if (!map.has(d)) map.set(d, []);
+  return map;
+}
+
 function addDaysISO(iso, n) {
   const [y, m, d] = iso.split('-').map(Number);
   return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
@@ -1963,7 +1981,7 @@ function streakStats(byDate) {
 }
 
 function renderCalendar() {
-  const byDate = sessionsByDate();
+  const byDate = trainedByDate();
   const stats = streakStats(byDate);
   const monthKey = calYear + '-' + String(calMonth + 1).padStart(2, '0');
   let monthDays = 0;
@@ -2008,7 +2026,18 @@ function renderCalendar() {
     const num = document.createElement('span');
     num.textContent = day;
     cell.appendChild(num);
-    if (recs) {
+    if (recs && !recs.length) {
+      // A marked gym day: trained, but no session to open.
+      const dots = document.createElement('span');
+      dots.className = 'cal-dots';
+      const dot = document.createElement('span');
+      dot.className = 'cal-dot';
+      dot.style.background = 'var(--muted)';
+      dots.appendChild(dot);
+      cell.appendChild(dots);
+      cell.setAttribute('aria-label', prettyDate(iso) + ', gym day, no details');
+      cell.addEventListener('click', () => toast(prettyDate(iso) + ': gym day, no details logged'));
+    } else if (recs) {
       const dots = document.createElement('span');
       dots.className = 'cal-dots';
       for (const type of [...new Set(recs.map(r => r.type))]) {
@@ -2890,6 +2919,34 @@ async function flushGymSync() {
   syncFlushing = false;
 }
 
+// One-time consolidation with the website: the public grid can hold gym days
+// that were marked there by hand and never logged here. Their dates are pulled
+// in once as marked days, so both places count the same days. Retried on the
+// next open until it succeeds.
+let gymImporting = false;
+async function importGymDays() {
+  if (gymImporting || data.gymDaysImported || !data.settings.syncToken) return;
+  gymImporting = true;
+  try {
+    const res = await fetch(SYNC_URL, { cache: 'no-store' });
+    if (res.ok) {
+      const body = await res.json();
+      if (body && Array.isArray(body.dates)) {
+        const before = trainedByDate().size;
+        data.gymDays = normalizeGymDays(data.gymDays.concat(body.dates));
+        data.gymDaysImported = true;
+        saveData(data);
+        const added = trainedByDate().size - before;
+        if (added > 0) {
+          toast('Added ' + added + ' gym day' + (added === 1 ? '' : 's') + ' from the website');
+          cloudRefresh();
+        }
+      }
+    }
+  } catch (e) { /* offline: retried on next open */ }
+  gymImporting = false;
+}
+
 // Full-session queue: a later op for the same id replaces the earlier one,
 // so an edit-then-delete sends only the delete.
 function queueSessionSync(id, op) {
@@ -2957,6 +3014,7 @@ $('sync-btn').addEventListener('click', () => {
     toast('Website sync on — sessions push automatically');
     flushGymSync();
     flushSessionSync();
+    importGymDays();
   } else {
     toast('Website sync off');
   }
@@ -2964,6 +3022,7 @@ $('sync-btn').addEventListener('click', () => {
 
 window.addEventListener('online', flushGymSync);
 window.addEventListener('online', flushSessionSync);
+window.addEventListener('online', importGymDays);
 
 /* ---------------- Cloud sync ----------------
    Opt-in, two-way sync of everything (sessions, food days, body weight,
@@ -3028,6 +3087,7 @@ function cloudRecords() {
   for (const iso of Object.keys(data.weights)) m.set('weight/' + iso, data.weights[iso]);
   m.set('inventory/all', data.foods);
   m.set('exercises/all', data.customExercises);
+  m.set('gymdays/all', data.gymDays);
   m.set('settings/all', cloudSettingsDoc());
   return m;
 }
@@ -3117,6 +3177,8 @@ function cloudApply(r) {
     const c = r.data;
     const names = list => (Array.isArray(list) ? list.filter(x => typeof x === 'string' && x) : []);
     val = c && typeof c === 'object' ? { push: names(c.push), pull: names(c.pull), legs: names(c.legs) } : undefined;
+  } else if (r.kind === 'gymdays' && r.id === 'all') {
+    val = Array.isArray(r.data) ? normalizeGymDays(r.data) : undefined;
   } else if (r.kind === 'settings' && r.id === 'all') {
     val = r.data && typeof r.data === 'object'
       ? normalizeSettings(Object.assign({}, r.data, { cloudUrl: data.settings.cloudUrl, cloudToken: data.settings.cloudToken }))
@@ -3138,6 +3200,7 @@ function cloudApply(r) {
   else if (r.kind === 'weight') data.weights[r.id] = val;
   else if (r.kind === 'inventory') data.foods = val;
   else if (r.kind === 'exercises') data.customExercises = val;
+  else if (r.kind === 'gymdays') data.gymDays = val;
   else if (r.kind === 'settings') data.settings = val;
   return true;
 }
@@ -3323,6 +3386,8 @@ $('import-file').addEventListener('change', () => {
         foods: normalizeFoods(d.foods),
         foodDays: normalizeFoodDays(d.foodDays),
         weights: normalizeWeights(d.weights),
+        gymDays: normalizeGymDays(d.gymDays),
+        gymDaysImported: !!d.gymDaysImported,
       };
       // An imported backup is treated like a new device: it merges with the
       // cloud copy instead of deleting whatever the backup does not contain.
@@ -3338,6 +3403,7 @@ $('import-file').addEventListener('change', () => {
       flushGymSync();
       flushSessionSync();
       toast('Backup imported');
+      importGymDays();
     } catch (e) {
       toast('That file isn’t a Rep Log backup');
     } finally {
@@ -4219,7 +4285,7 @@ function slopeOf(pts) {
 function insightData(days, end) {
   const start = addDaysISO(end, -(days - 1));
   const inRange = d => d >= start && d <= end;
-  const gymDates = new Set(data.sessions.map(s => s.date));
+  const gymDates = new Set(trainedByDate().keys());
 
   const food = Object.keys(data.foodDays)
     .filter(d => inRange(d) && data.foodDays[d].items.some(i => i.done))
@@ -4236,7 +4302,10 @@ function insightData(days, end) {
   }
 
   const sessions = data.sessions.filter(s => inRange(s.date)).sort((a, b) => a.date.localeCompare(b.date));
-  return { start, end, days, food, weights, kgPerWeek, sessions };
+  // Marked gym days in the window that have no session of their own.
+  const logged = new Set(sessions.map(s => s.date));
+  const marked = data.gymDays.filter(x => inRange(x) && !logged.has(x)).length;
+  return { start, end, days, food, weights, kgPerWeek, sessions, marked };
 }
 
 // Best set of an exercise entry as one number: estimated 1RM (Epley) when
@@ -4608,14 +4677,18 @@ function renderInsights() {
   /* ---- training ---- */
   const train = section('Training');
   if (!d.sessions.length) {
-    train.appendChild(el('p', 'ins-note', 'No workouts saved in this range.'));
+    train.appendChild(el('p', 'ins-note', d.marked
+      ? d.marked + ' gym day' + (d.marked === 1 ? '' : 's') + ' in this range, marked without workout details.'
+      : 'No workouts saved in this range.'));
   } else {
     const days = new Set(d.sessions.map(s => s.date)).size;
     const mins = d.sessions.filter(s => s.clockIn && s.clockOut).map(s => gymMinutes(s.clockIn, s.clockOut));
     const sets = d.sessions.reduce((a, s) => a + (s.entries || []).reduce((b, e) => b + e.sets.length, 0), 0);
+    // Marked gym days count as sessions here; only the detail stats below skip them.
+    const total = d.sessions.length + d.marked, prevTotal = prev.sessions.length + prev.marked;
     tiles(train, [
-      [String(d.sessions.length), 'Sessions', prev.sessions.length ? vs(d.sessions.length, prev.sessions.length) : days + ' days trained'],
-      [fmtNum(d.sessions.length / weeks), 'Per week'],
+      [String(total), 'Sessions', d.marked ? d.marked + ' without details' : prevTotal ? vs(total, prevTotal) : days + ' days trained'],
+      [fmtNum(total / weeks), 'Per week'],
       [mins.length ? fmtDuration(Math.round(mean(mins))) : '·', 'Avg time', fmtInt(sets) + ' sets total'],
     ]);
     train.appendChild(el('div', 'ins-sub', 'Split balance'));
@@ -4698,6 +4771,7 @@ renderGoalsButton();
 renderCloudButton();
 flushGymSync();
 flushSessionSync();
+importGymDays();
 cloudSync();
 if (navigator.share) { $('share-btn').hidden = false; $('food-share').hidden = false; }
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
